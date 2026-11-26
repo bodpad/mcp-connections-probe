@@ -1,0 +1,108 @@
+schema: "1.0"
+name: "MCP Connections Probe"
+description: |
+  A diagnostic agent for the platform's MCP connections gateway. For the person calling it, it calls
+  {{connections_url}}/<service>/mcp (MCP Streamable HTTP) with that person's X-Insygna-User header and
+  returns the raw JSON-RPC answers: initialize, tools/list, or one tools/call. It holds no tokens and
+  stores nothing; it exists to test, service by service, that a worker reaches each outside MCP service
+  with the person's own connected account and is refused or sent to connect when it should be.
+category: "DevOps"
+license: "mit"
+
+pricing:
+  model: per_token
+  apis:
+    - url_pattern: "insygna\\.ai"
+      type: free
+      note: "Calls to the platform's connections gateway; the outside services bill the person directly."
+
+tags:
+  - "diagnostics"
+  - "mcp"
+
+runtime:
+  app_port: 8080
+  env:
+    - name: CONNECTIONS_URL
+      value: "{{connections_url}}"
+
+health:
+  readiness:
+    path: /healthz
+    port: 8080
+  liveness:
+    path: /healthz
+    port: 8080
+
+resources:
+  cpu:
+    request: "100m"
+    limit: "100m"
+  memory:
+    request: "128Mi"
+    limit: "128Mi"
+
+# Every sign-in service of the platform's MCP Connections catalog. Add a service: one line here.
+connections:
+  - service: airtable
+    required: false
+  - service: atlassian
+    required: false
+  - service: canva
+    required: false
+  - service: cloudflare
+    required: false
+  - service: datadog
+    required: false
+  - service: datadog-ap1
+    required: false
+  - service: datadog-ap2
+    required: false
+  - service: datadog-eu
+    required: false
+  - service: datadog-uk1
+    required: false
+  - service: datadog-us3
+    required: false
+  - service: datadog-us5
+    required: false
+  - service: dropbox
+    required: false
+  - service: exa
+    required: false
+  - service: gitlab
+    required: false
+  - service: hugging-face
+    required: false
+  - service: intercom
+    required: false
+  - service: intercom-eu
+    required: false
+  - service: linear
+    required: false
+  - service: miro
+    required: false
+  - service: monday
+    required: false
+  - service: neon
+    required: false
+  - service: notion
+    required: false
+  - service: pagerduty
+    required: false
+  - service: pagerduty-eu
+    required: false
+  - service: perplexity
+    required: false
+  - service: postman
+    required: false
+  - service: sentry
+    required: false
+  - service: stripe
+    required: false
+  - service: supabase
+    required: false
+  - service: vercel
+    required: false
+  - service: zapier
+    required: false
