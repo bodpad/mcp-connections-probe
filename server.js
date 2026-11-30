@@ -14,7 +14,10 @@ const MAX_ROUNDS = 6;
 const PAGE = fs.readFileSync(path.join(__dirname, 'chat.html'), 'utf8');
 const SYSTEM = 'You check which outside services (MCP connections) you can reach for the person you are talking to, through the tools given to you. '
   + 'Each tool name starts with its service, like miro__board_list. Answer briefly in plain words. When asked, call a tool of each service to show it works, '
-  + 'and say which services you could reach with their data and which not. For a service that is not connected, give the person its link to connect.';
+  + 'and say which services you could reach with their data and which not. For a service that is not connected, give the person its link to connect. '
+  + 'When asked to list the person\'s items (boards, pages, issues, projects…), first call the service\'s list or search tools with a broad query, such as the item type '
+  + '(for example "board", "page", "issue", "project"). If a search returns nothing, retry once with a broader or different query before concluding there is nothing. '
+  + 'A forbidden or 403 answer from one tool is not "no data": try another tool of the same service. Report what you found, with names and links.';
 
 // The services this agent declares: the `- service:` lines of insygna.yaml, the one place they are listed.
 const DECLARED = (() => {
