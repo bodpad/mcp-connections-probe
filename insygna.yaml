@@ -43,68 +43,10 @@ resources:
     limit: "128Mi"
 
 # MCP connections the agent calls through the platform gateway, with the caller's own connection.
-# Miro is required so activation shows the hold; every other sign-in service is optional.
+# Miro is required, so activation waits until the requester has connected it; Notion is optional.
 mcp:
   connections:
-    - service: airtable
-      required: false
-    - service: atlassian
-      required: false
-    - service: canva
-      required: false
-    - service: cloudflare
-      required: false
-    - service: datadog
-      required: false
-    - service: datadog-ap1
-      required: false
-    - service: datadog-ap2
-      required: false
-    - service: datadog-eu
-      required: false
-    - service: datadog-uk1
-      required: false
-    - service: datadog-us3
-      required: false
-    - service: datadog-us5
-      required: false
-    - service: dropbox
-      required: false
-    - service: exa
-      required: false
-    - service: gitlab
-      required: false
-    - service: hugging-face
-      required: false
-    - service: intercom
-      required: false
-    - service: intercom-eu
-      required: false
-    - service: linear
-      required: false
     - service: miro
       required: true
-    - service: monday
-      required: false
-    - service: neon
-      required: false
     - service: notion
-      required: false
-    - service: pagerduty
-      required: false
-    - service: pagerduty-eu
-      required: false
-    - service: perplexity
-      required: false
-    - service: postman
-      required: false
-    - service: sentry
-      required: false
-    - service: stripe
-      required: false
-    - service: supabase
-      required: false
-    - service: vercel
-      required: false
-    - service: zapier
       required: false
