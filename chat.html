@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Connections Probe</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1b2330;--muted:#5b6676;--line:#dde2ea;--accent:#2f6f8f;--ok:#1f7a4d;--bad:#b4232a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:24px 16px;display:flex;flex-direction:column;gap:16px;min-height:100vh}
+h1{font-size:20px;margin:0}p.sub{margin:0;color:var(--muted)}
+#log{flex:1;display:flex;flex-direction:column;gap:12px}
+.msg{padding:12px 14px;border-radius:10px;white-space:pre-wrap;max-width:90%}
+.me{align-self:flex-end;background:var(--accent);color:#fff}.bot{align-self:flex-start;background:var(--card);border:1px solid var(--line)}
+.calls{margin-top:8px;font-size:13px;color:var(--muted)}.calls span{display:inline-block;margin:2px 6px 0 0;padding:1px 8px;border-radius:999px;border:1px solid var(--line)}
+.calls .ok{color:var(--ok);border-color:var(--ok)}.calls .bad{color:var(--bad);border-color:var(--bad)}
+form{display:flex;gap:8px}input{flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font:inherit}
+button{padding:10px 16px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}button:disabled{opacity:.6}
+.hint{font-size:13px;color:var(--muted)}
+</style></head><body><div class="wrap">
+<div><h1>MCP Connections Probe — ask about your connected services</h1>
+<p class="sub">It reaches your outside services through the platform, with your own connections.</p></div>
+<div id="svc" class="bot msg" style="max-width:100%">Checking your services…</div>
+<div id="log"></div>
+<div class="hint">Try: "Which of my services can you reach?" or "List my Miro boards".</div>
+<form id="f"><input id="q" autocomplete="off" placeholder="Ask something…" aria-label="Message"><button id="b">Send</button></form>
+</div>
+<script>
+const log=document.getElementById('log'),f=document.getElementById('f'),q=document.getElementById('q'),b=document.getElementById('b');
+const history=[];
+(async()=>{const box=document.getElementById('svc');try{const r=await fetch('services');const j=await r.json();box.textContent='';
+const h=document.createElement('strong');h.textContent='Your services';box.appendChild(h);
+for(const s of j.services){const line=document.createElement('div');line.textContent=(s.status==='connected'?'✓ ':'• ')+s.service+' — '+s.status+(s.status==='connected'?' ('+s.tools+' tools)':'');
+if(s.link){line.textContent+=' — ';const a=document.createElement('a');a.href=s.link;a.target='_blank';a.textContent='connect';line.appendChild(a);}box.appendChild(line);}}
+catch(e){box.textContent='Could not check your services: '+e.message;}})();
+function add(role,text,calls){const d=document.createElement('div');d.className='msg '+(role==='user'?'me':'bot');d.textContent=text;
+if(calls&&calls.length){const c=document.createElement('div');c.className='calls';c.textContent='Tools used: ';
+for(const x of calls){const s=document.createElement('span');s.className=x.ok?'ok':'bad';s.textContent=x.service+' · '+x.tool+(x.ok?' ✓':' ✗');c.appendChild(s);}d.appendChild(c);}
+log.appendChild(d);d.scrollIntoView({block:'end'});return d;}
+f.addEventListener('submit',async e=>{e.preventDefault();const text=q.value.trim();if(!text)return;q.value='';add('user',text);history.push({role:'user',content:text});
+b.disabled=true;const wait=add('assistant','Thinking…');
+try{const r=await fetch('chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messages:history})});const j=await r.json();
+wait.remove();add('assistant',j.text||j.error||'(no answer)',j.calls);history.push({role:'assistant',content:j.text||''});}
+catch(err){wait.remove();add('assistant','The agent did not answer: '+err.message);}finally{b.disabled=false;q.focus();}});
+</script></body></html>

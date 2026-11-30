@@ -8,6 +8,13 @@ const PORT = Number(process.env.PORT || 8080);
 const BASE = (process.env.CONNECTIONS_URL || '').replace(/\/+$/, '');
 const PROTOCOL = '2025-06-18';
 const TIMEOUT_MS = 25000;
+const MODEL = process.env.LLM_MODEL || 'claude-sonnet-5-5';
+const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
+const MAX_ROUNDS = 6;
+const PAGE = fs.readFileSync(path.join(__dirname, 'chat.html'), 'utf8');
+const SYSTEM = 'You check which outside services (MCP connections) you can reach for the person you are talking to, through the tools given to you. '
+  + 'Each tool name starts with its service, like miro__board_list. Answer briefly in plain words. When asked, call a tool of each service to show it works, '
+  + 'and say which services you could reach with their data and which not. For a service that is not connected, give the person its link to connect.';
 
 // The services this agent declares: the `- service:` lines of insygna.yaml, the one place they are listed.
 const DECLARED = (() => {
@@ -18,7 +25,7 @@ const DECLARED = (() => {
 })();
 
 /** One JSON-RPC POST to the gateway; the answer is parsed whether it comes as JSON or as an event stream. */
-async function rpc(service, body, user, sessionId) {
+async function rpc(service, body, user, sessionId, timeoutMs = TIMEOUT_MS) {
   const headers = {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
@@ -29,7 +36,7 @@ async function rpc(service, body, user, sessionId) {
   const url = `${BASE}/${service}/mcp`;
   const started = Date.now();
   try {
-    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text();
     let parsed = null;
     const type = res.headers.get('content-type') || '';
@@ -50,16 +57,16 @@ async function rpc(service, body, user, sessionId) {
 }
 
 /** initialize → notifications/initialized → the asked method. */
-async function probe(service, user, method, params) {
+async function probe(service, user, method, params, timeoutMs = TIMEOUT_MS) {
   const steps = {};
   steps.initialize = await rpc(service, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.0.0' } },
-  }, user);
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.0' } },
+  }, user, null, timeoutMs);
   const sid = steps.initialize.sessionId;
   if (steps.initialize.status && steps.initialize.status < 300) {
-    await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, sid);
-    steps[method] = await rpc(service, { jsonrpc: '2.0', id: 2, method, params: params || {} }, user, sid);
+    await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, sid, timeoutMs);
+    steps[method] = await rpc(service, { jsonrpc: '2.0', id: 2, method, params: params || {} }, user, sid, timeoutMs);
   }
   return steps;
 }
@@ -74,6 +81,100 @@ function summary(steps, method) {
   return { ok: r.status >= 200 && r.status < 300, status: r.status, body: b };
 }
 
+const PLATFORM = BASE.replace(/\/connect$/, '');
+const MAX_TOOLS = 200;
+
+/** Every declared service for this person: its status and its tools (named <service>__<tool>). 5 s per service. */
+async function servicesFor(user) {
+  const services = [];
+  const tools = [];
+  await Promise.all(DECLARED.map(async (service) => {
+    const steps = await probe(service, user, 'tools/list', {}, 5000);
+    const r = steps['tools/list'] || steps.initialize;
+    const b = r && r.body;
+    const list = b && b.result && Array.isArray(b.result.tools) ? b.result.tools : null;
+    let status; let count = 0;
+    if (!list) status = 'unavailable';
+    else if (list.length && list.every((t) => /^connect_/.test(t.name))) status = 'not connected';
+    else if (!list.length) status = 'not available yet';
+    else { status = 'connected'; count = list.length; }
+    services.push({ service, status, tools: count, link: status === 'not connected' ? `${PLATFORM}/mcp-connections?service=${service}` : null });
+    for (const t of list || []) {
+      const schema = t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} };
+      tools.push({ service, tool: t.name, def: {
+        name: `${service}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
+        description: String(t.description || t.name).slice(0, 1000),
+        input_schema: { type: 'object', ...schema },
+      } });
+    }
+  }));
+  services.sort((a, b) => a.service.localeCompare(b.service));
+  const order = { connected: 0, 'not connected': 1, 'not available yet': 2, unavailable: 3 };
+  services.sort((a, b) => order[a.status] - order[b.status] || a.service.localeCompare(b.service));
+  return { services, tools: tools.slice(0, MAX_TOOLS), capped: tools.length > MAX_TOOLS };
+}
+
+function statusTable(services) {
+  return services.map((s) => `- ${s.service}: ${s.status}${s.status === 'connected' ? ` (${s.tools} tools)` : ''}${s.link ? ` — connect at ${s.link}` : ''}`).join('\n');
+}
+
+async function anthropic(system, messages, tools) {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model: MODEL, max_tokens: 1500, system, messages, tools: tools.length ? tools : undefined }),
+    signal: AbortSignal.timeout(90000),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`The model answered ${res.status}: ${body && body.error ? body.error.message : 'no details'}`);
+  return body;
+}
+
+/** One chat turn: the model, with this person's MCP tools, until it answers in words. */
+async function chat(history, user) {
+  if (!ANTHROPIC_KEY) return { text: 'No Anthropic key is set for this agent. Grant ANTHROPIC_API_KEY in Keys & Secrets.', calls: [] };
+  const { services, tools: available, capped } = await servicesFor(user);
+  const system = `${SYSTEM}\n\nThe person's services right now (checked just now; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${capped ? `\nOnly the first ${MAX_TOOLS} tools are given to you.` : ''}`;
+  const byName = new Map(available.map((a) => [a.def.name, a]));
+  const messages = history.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    .map((m) => ({ role: m.role, content: m.content }));
+  const calls = [];
+  for (let round = 0; round <= MAX_ROUNDS; round++) {
+    const reply = await anthropic(system, messages, round === MAX_ROUNDS ? [] : available.map((a) => a.def));
+    const uses = (reply.content || []).filter((c) => c.type === 'tool_use');
+    if (!uses.length) {
+      return { text: (reply.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n').trim(), calls };
+    }
+    messages.push({ role: 'assistant', content: reply.content });
+    const results = [];
+    for (const u of uses) {
+      const a = byName.get(u.name);
+      let text; let ok = false;
+      if (!a) { text = `Unknown tool ${u.name}`; } else {
+        const steps = await probe(a.service, user, 'tools/call', { name: a.tool, arguments: u.input || {} });
+        const r = steps['tools/call'] || steps.initialize;
+        const b = r.body;
+        if (b && b.result) { text = (b.result.content || []).map((c) => c.text || '').join('\n') || JSON.stringify(b.result); ok = !b.result.isError; }
+        else if (b && b.error) text = `Error: ${b.error.message || JSON.stringify(b.error)}`;
+        else text = r.error ? `Error: ${r.error}` : `HTTP ${r.status}`;
+      }
+      calls.push({ service: a ? a.service : '?', tool: a ? a.tool : u.name, ok });
+      results.push({ type: 'tool_result', tool_use_id: u.id, content: String(text).slice(0, 20000), is_error: !ok });
+    }
+    messages.push({ role: 'user', content: results });
+  }
+  return { text: 'Stopped after too many tool calls.', calls };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; if (data.length > 200000) reject(new Error('too large')); });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
+
 function send(res, code, obj) {
   res.writeHead(code, { 'content-type': 'application/json' });
   res.end(JSON.stringify(obj, null, 2));
@@ -84,13 +185,27 @@ http.createServer(async (req, res) => {
   const user = req.headers['x-insygna-user'] || null;
   try {
     if (u.pathname === '/healthz') return send(res, 200, { ok: true });
-    if (u.pathname === '/' ) {
+    if (u.pathname === '/' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return res.end(PAGE);
+    }
+    if (u.pathname === '/info') {
       return send(res, 200, {
         connectionsUrl: BASE || null, declared: DECLARED, personHeaderPresent: Boolean(user),
         use: ['/probe?service=miro', '/probe?service=miro&method=tools/call&tool=<name>&args=<json>', '/probe/all'],
       });
     }
     if (!BASE) return send(res, 500, { error: 'CONNECTIONS_URL is not set' });
+    if (u.pathname === '/services') {
+      const { services, capped } = await servicesFor(user);
+      return send(res, 200, { personHeaderPresent: Boolean(user), services, capped });
+    }
+    if (u.pathname === '/chat' && req.method === 'POST') {
+      let body;
+      try { body = JSON.parse(await readBody(req)); } catch { return send(res, 400, { error: 'body is not JSON' }); }
+      try { return send(res, 200, await chat(Array.isArray(body.messages) ? body.messages : [], user)); }
+      catch (e) { return send(res, 200, { text: String(e.message || e), calls: [] }); }
+    }
     if (u.pathname === '/probe') {
       const service = u.searchParams.get('service');
       if (!service || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(service)) return send(res, 400, { error: 'service=<catalog id> is required' });
