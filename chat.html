@@ -24,7 +24,7 @@ button{padding:10px 16px;border:0;border-radius:8px;background:var(--accent);col
 </div>
 <script>
 const log=document.getElementById('log'),f=document.getElementById('f'),q=document.getElementById('q'),b=document.getElementById('b');
-const history=[];
+let history=[];
 (async()=>{const box=document.getElementById('svc');try{const r=await fetch('services');const j=await r.json();box.textContent='';
 const h=document.createElement('strong');h.textContent='Your services';box.appendChild(h);
 for(const s of j.services){const line=document.createElement('div');line.textContent=(s.status==='connected'?'✓ ':'• ')+s.service+' — '+s.status+(s.status==='connected'?' ('+s.tools+' tools)':'');
@@ -37,6 +37,6 @@ log.appendChild(d);d.scrollIntoView({block:'end'});return d;}
 f.addEventListener('submit',async e=>{e.preventDefault();const text=q.value.trim();if(!text)return;q.value='';add('user',text);history.push({role:'user',content:text});
 b.disabled=true;const wait=add('assistant','Thinking…');
 try{const r=await fetch('chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messages:history})});const j=await r.json();
-wait.remove();add('assistant',j.text||j.error||'(no answer)',j.calls);history.push({role:'assistant',content:j.text||''});}
+wait.remove();add('assistant',j.text||j.error||'(no answer)',j.calls);if(Array.isArray(j.messages))history=j.messages;else history.push({role:'assistant',content:j.text||''});}
 catch(err){wait.remove();add('assistant','The agent did not answer: '+err.message);}finally{b.disabled=false;q.focus();}});
 </script></body></html>

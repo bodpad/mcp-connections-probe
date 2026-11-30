@@ -139,14 +139,15 @@ async function chat(history, user) {
   const { services, tools: available, capped } = await servicesFor(user);
   const system = `${SYSTEM}\n\nThe person's services right now (checked just now; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${capped ? `\nOnly the first ${MAX_TOOLS} tools are given to you.` : ''}`;
   const byName = new Map(available.map((a) => [a.def.name, a]));
-  const messages = history.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-    .map((m) => ({ role: m.role, content: m.content }));
+  // The whole conversation, tool calls and their results included, so a later turn knows what earlier turns really did.
+  const messages = cleanHistory(history);
   const calls = [];
   for (let round = 0; round <= MAX_ROUNDS; round++) {
     const reply = await anthropic(system, messages, round === MAX_ROUNDS ? [] : available.map((a) => a.def));
     const uses = (reply.content || []).filter((c) => c.type === 'tool_use');
     if (!uses.length) {
-      return { text: (reply.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n').trim(), calls };
+      messages.push({ role: 'assistant', content: reply.content || [] });
+      return { text: (reply.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n').trim(), calls, messages: compact(messages) };
     }
     messages.push({ role: 'assistant', content: reply.content });
     const results = [];
@@ -166,13 +167,39 @@ async function chat(history, user) {
     }
     messages.push({ role: 'user', content: results });
   }
-  return { text: 'Stopped after too many tool calls.', calls };
+  return { text: 'Stopped after too many tool calls.', calls, messages: compact(messages) };
+}
+
+const BLOCKS = new Set(['text', 'tool_use', 'tool_result']);
+
+/** The history the page sent back: user/assistant turns whose content is text or text/tool_use/tool_result blocks. */
+function cleanHistory(history) {
+  const out = [];
+  for (const m of Array.isArray(history) ? history : []) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    if (typeof m.content === 'string') { out.push({ role: m.role, content: m.content }); continue; }
+    if (!Array.isArray(m.content)) continue;
+    const content = m.content.filter((b) => b && BLOCKS.has(b.type)).map((b) => {
+      if (b.type === 'text') return { type: 'text', text: String(b.text || '') };
+      if (b.type === 'tool_use') return { type: 'tool_use', id: String(b.id), name: String(b.name), input: b.input || {} };
+      return { type: 'tool_result', tool_use_id: String(b.tool_use_id), content: String(b.content || '').slice(0, 4000), is_error: Boolean(b.is_error) };
+    });
+    if (content.length) out.push({ role: m.role, content });
+  }
+  return out;
+}
+
+/** The transcript handed back to the page: tool results shortened so the next request stays small. */
+function compact(messages) {
+  return messages.map((m) => (Array.isArray(m.content)
+    ? { role: m.role, content: m.content.map((b) => (b.type === 'tool_result' ? { ...b, content: String(b.content || '').slice(0, 4000) } : b)) }
+    : m));
 }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 200000) reject(new Error('too large')); });
+    req.on('data', (c) => { data += c; if (data.length > 2000000) reject(new Error('too large')); });
     req.on('end', () => resolve(data));
     req.on('error', reject);
   });
@@ -192,6 +219,7 @@ http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(PAGE);
     }
+    if (u.pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
     if (u.pathname === '/info') {
       return send(res, 200, {
         connectionsUrl: BASE || null, declared: DECLARED, personHeaderPresent: Boolean(user),
