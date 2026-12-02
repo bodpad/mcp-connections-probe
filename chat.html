@@ -27,7 +27,7 @@ const log=document.getElementById('log'),f=document.getElementById('f'),q=docume
 let history=[];
 (async()=>{const box=document.getElementById('svc');try{const r=await fetch('services');const j=await r.json();box.textContent='';
 const h=document.createElement('strong');h.textContent='Your services';box.appendChild(h);
-for(const s of j.services){const line=document.createElement('div');line.textContent=(s.status==='connected'?'✓ ':'• ')+s.service+' — '+s.status+(s.status==='connected'?' ('+s.tools+' tools)':'');
+for(const s of j.services){const line=document.createElement('div');line.textContent=(s.status==='connected'?'✓ ':'• ')+s.service+' — '+s.status+(s.status==='connected'?' ('+s.tools+' tools'+(s.given===false?', not given to the model this turn: over the tool limit':'')+')':'');
 if(s.link){line.textContent+=' — ';const a=document.createElement('a');a.href=s.link;a.target='_blank';a.textContent='connect';line.appendChild(a);}box.appendChild(line);}}
 catch(e){box.textContent='Could not check your services: '+e.message;}})();
 function add(role,text,calls){const d=document.createElement('div');d.className='msg '+(role==='user'?'me':'bot');d.textContent=text;
