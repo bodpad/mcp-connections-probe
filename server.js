@@ -74,6 +74,45 @@ async function probe(service, user, method, params, timeoutMs = TIMEOUT_MS) {
   return steps;
 }
 
+// ---- MCP sessions, kept per person and service (PI-2418) ----
+// A session the server gave (mcp-session-id) is reused for every later request of that person to that service, in
+// this turn and the next, instead of initialize + notifications/initialized before each one. A server that gives no
+// session id is stateless and keeps the handshake per request. A kept session the server no longer knows (404, 400,
+// 410 — e.g. it restarted, or the request reached another replica) is dropped and the request sent once more on a
+// new one; a request that may have run (no HTTP answer) is never repeated.
+const SESSION_TTL_MS = 10 * 60000;
+const sessions = new Map();
+let rpcId = 10;
+
+function sessionLost(r) { return r.status === 404 || r.status === 400 || r.status === 410; }
+
+async function openSession(service, user, timeoutMs) {
+  const init = await rpc(service, {
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.5' } },
+  }, user, null, timeoutMs);
+  if (!init.status || init.status >= 300) return { init, ok: false, sid: null };
+  await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, init.sessionId, timeoutMs);
+  return { init, ok: true, sid: init.sessionId || null };
+}
+
+/** One request on the person's session with the service; `steps` as probe() returns them, `reused` when no handshake was needed. */
+async function sessionRequest(service, user, method, params, timeoutMs = TIMEOUT_MS, now = Date.now) {
+  const key = `${personKey(user)}|${service}`;
+  const kept = sessions.get(key);
+  if (kept && now() - kept.at < SESSION_TTL_MS) {
+    const r = await rpc(service, { jsonrpc: '2.0', id: ++rpcId, method, params: params || {} }, user, kept.id, timeoutMs);
+    if (!sessionLost(r)) { kept.at = now(); return { steps: { [method]: r }, reused: true }; }
+  }
+  sessions.delete(key);
+  const opened = await openSession(service, user, timeoutMs);
+  const steps = { initialize: opened.init };
+  if (!opened.ok) return { steps, reused: false };
+  if (opened.sid) sessions.set(key, { id: opened.sid, at: now() });
+  steps[method] = await rpc(service, { jsonrpc: '2.0', id: ++rpcId, method, params: params || {} }, user, opened.sid, timeoutMs);
+  return { steps, reused: false };
+}
+
 function summary(steps, method) {
   const r = steps[method] || steps.initialize;
   const b = r.body;
@@ -142,23 +181,27 @@ function selectTools(answers, declared = DECLARED, max = MAX_TOOLS) {
   return { services, tools, capped: withheld.length > 0, withheld };
 }
 
-// tools/list per service: long enough for a cold first call (token exchange at the gateway), which is why it was
-// "unavailable" at 5 s; the answer is kept for a minute, so the wait is paid once, not on every turn.
+// tools/list per service: long enough for a cold first call (token exchange at the gateway).
 const LIST_TIMEOUT_MS = 12000;
-const SERVICES_TTL_MS = 60000;
-// An answer with a service that could not be listed is kept briefly, so a blip does not hide it for a minute.
-const PARTIAL_TTL_MS = 10000;
+// The list is kept until a connection changes (a call fails, or the page lists again on load). These only start a
+// refresh in the background — a turn never waits for one: a safety refresh, and a sooner retry of a service that could
+// not be listed (the v1.3.4 cache instead expired a whole list with one unlisted service after 10 s, and every turn
+// then waited 4-5 s for all of them again).
+const REFRESH_AFTER_MS = 5 * 60000;
+const RETRY_UNAVAILABLE_MS = 30000;
 const ANTHROPIC_URL = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
 
 /** Every declared service for this person: its status and its tools (named <service>__<tool>). */
 async function listServices(user) {
   const answers = await Promise.all(DECLARED.map(async (service) => {
-    const steps = await probe(service, user, 'tools/list', {}, LIST_TIMEOUT_MS);
+    const { steps } = await sessionRequest(service, user, 'tools/list', {}, LIST_TIMEOUT_MS);
     const r = steps['tools/list'] || steps.initialize;
     const b = r && r.body;
     return { service, list: b && b.result && Array.isArray(b.result.tools) ? b.result.tools : null };
   }));
-  return selectTools(answers);
+  const value = selectTools(answers);
+  primeAtlassianSites(user, value);
+  return value;
 }
 
 /**
@@ -181,25 +224,97 @@ function personKey(user) {
 const servicesCache = new Map();
 
 /**
- * servicesFor with a per-person cache: kept SERVICES_TTL_MS (PARTIAL_TTL_MS when a service could not be listed), one
- * listing in flight per person, `fresh` to list again (the page does on load, so a Connect or Disconnect shows at once).
+ * This person's services, from the cache whenever there is a list: a turn waits only for the very first listing (or a
+ * `fresh` one, which the page asks for on load so a Connect or Disconnect shows at once). An old list, one marked stale
+ * by a failed call, or one with a service that could not be listed is refreshed in the background, one listing in
+ * flight per person, and the next turn gets the new one. A failed refresh keeps the list it had.
  */
 function servicesFor(user, { fresh = false, now = Date.now, list = listServices } = {}) {
   const key = personKey(user);
-  const hit = servicesCache.get(key);
-  if (!fresh && hit && (hit.pending || now() - hit.at < hit.ttl)) return hit.promise;
-  const entry = { at: now(), ttl: SERVICES_TTL_MS, pending: true };
-  entry.promise = list(user).then((value) => {
-    entry.pending = false;
-    entry.at = now();
-    entry.ttl = value.services.some((s) => s.status === 'unavailable') ? PARTIAL_TTL_MS : SERVICES_TTL_MS;
-    return value;
-  }, (e) => { servicesCache.delete(key); throw e; });
-  servicesCache.set(key, entry);
-  return entry.promise;
+  let entry = servicesCache.get(key);
+  if (!entry) { entry = { value: null, at: 0, stale: false, refreshing: null }; servicesCache.set(key, entry); }
+  const refresh = () => {
+    if (entry.refreshing) return entry.refreshing;
+    entry.refreshing = Promise.resolve().then(() => list(user)).then((value) => {
+      entry.value = value; entry.at = now(); entry.stale = false; entry.refreshing = null;
+      return value;
+    }, (e) => {
+      entry.refreshing = null;
+      if (!entry.value && servicesCache.get(key) === entry) servicesCache.delete(key);
+      throw e;
+    });
+    return entry.refreshing;
+  };
+  if (fresh || !entry.value) return refresh();
+  const age = now() - entry.at;
+  const partial = entry.value.services.some((s) => s.status === 'unavailable');
+  if (entry.stale || age >= REFRESH_AFTER_MS || (partial && age >= RETRY_UNAVAILABLE_MS)) refresh().catch(() => {});
+  return Promise.resolve(entry.value);
 }
 
-function forgetServices(user) { servicesCache.delete(personKey(user)); }
+/** A call failed — a connection may have changed: the list is refreshed in the background, the current one still served. */
+function markServicesStale(user) {
+  const entry = servicesCache.get(personKey(user));
+  if (entry) entry.stale = true;
+}
+
+// ---- Atlassian sites: the cloudId every Jira/Confluence tool needs (PI-2418) ----
+// Known from a getAccessibleAtlassianResources answer — in the conversation, or the one listing asks for in the
+// background once Atlassian is connected — and put in the system prompt, so the first search carries the cloudId
+// instead of failing without it.
+const atlassianSites = new Map();
+
+function sitesFrom(text) {
+  const out = [];
+  const visit = (v) => {
+    if (Array.isArray(v)) return v.forEach(visit);
+    if (!v || typeof v !== 'object') return;
+    if (typeof v.id === 'string' && /^[0-9a-f-]{36}$/i.test(v.id) && typeof v.url === 'string') out.push({ id: v.id, name: String(v.name || ''), url: v.url });
+    Object.values(v).forEach(visit);
+  };
+  try { visit(JSON.parse(text)); } catch { /* not JSON */ }
+  if (!out.length) {
+    for (const m of String(text).matchAll(/"id"\s*:\s*"([0-9a-f-]{36})"[^{}]*?"url"\s*:\s*"([^"]+)"/gi)) out.push({ id: m[1], name: '', url: m[2] });
+  }
+  const seen = new Set();
+  return out.filter((x) => !seen.has(x.id) && seen.add(x.id));
+}
+
+function rememberSites(user, text) {
+  const sites = sitesFrom(text);
+  if (sites.length) atlassianSites.set(personKey(user), sites);
+  return sites;
+}
+
+/** The sites in the conversation (a getAccessibleAtlassianResources result), else the ones remembered for the person. */
+function sitesFor(user, messages = []) {
+  const ids = new Set();
+  for (const m of messages) if (Array.isArray(m.content)) for (const b of m.content) {
+    if (b.type === 'tool_use' && /^atlassian__getAccessibleAtlassianResources$/.test(b.name)) ids.add(b.id);
+  }
+  for (const m of messages) if (Array.isArray(m.content)) for (const b of m.content) {
+    if (b.type === 'tool_result' && ids.has(b.tool_use_id) && !b.is_error) rememberSites(user, String(b.content || ''));
+  }
+  return atlassianSites.get(personKey(user)) || [];
+}
+
+function sitesHint(sites) {
+  if (!sites.length) return '';
+  return `\nThe person's Atlassian sites (from getAccessibleAtlassianResources): ${sites.map((s) => `${s.name || s.url} — cloudId ${s.id} (${s.url})`).join('; ')}. `
+    + 'Pass this cloudId to Atlassian (Jira, Confluence) tools; there is no need to look it up again.';
+}
+
+function primeAtlassianSites(user, value) {
+  if (atlassianSites.has(personKey(user))) return;
+  const s = value.services.find((x) => x.service === 'atlassian');
+  if (!s || s.status !== 'connected') return;
+  const tool = value.tools.find((t) => t.service === 'atlassian' && t.tool === 'getAccessibleAtlassianResources');
+  if (!tool) return;
+  sessionRequest('atlassian', user, 'tools/call', { name: tool.tool, arguments: {} }).then(({ steps }) => {
+    const b = steps['tools/call'] && steps['tools/call'].body;
+    if (b && b.result && !b.result.isError) rememberSites(user, (b.result.content || []).map((c) => c.text || '').join('\n'));
+  }).catch(() => {});
+}
 
 function statusTable(services) {
   return services.map((s) => {
@@ -245,7 +360,7 @@ async function anthropic(body) {
 /** One tool call through the gateway: the text the model gets, and whether it succeeded. */
 async function callTool(a, u, user) {
   if (!a) return { text: `Unknown tool ${u.name}`, ok: false };
-  const steps = await probe(a.service, user, 'tools/call', { name: a.tool, arguments: u.input || {} });
+  const { steps } = await sessionRequest(a.service, user, 'tools/call', { name: a.tool, arguments: u.input || {} });
   const r = steps['tools/call'] || steps.initialize;
   const b = r.body;
   if (b && b.result) return { text: (b.result.content || []).map((c) => c.text || '').join('\n') || JSON.stringify(b.result), ok: !b.result.isError };
@@ -260,7 +375,7 @@ async function chat(history, user) {
   const timings = { servicesMs: 0, modelMs: [], toolsMs: [], cache: [] };
   const { services, tools: available, withheld } = await servicesFor(user);
   timings.servicesMs = Date.now() - started;
-  const dynamicSystem = `The person's services (checked within the last minute; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${withheld.length ? `\nThe tools of ${withheld.join(', ')} are not given to you this turn (over the ${MAX_TOOLS}-tool limit); say so if asked about them.` : ''}`;
+  const servicesText = `The person's services (answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${withheld.length ? `\nThe tools of ${withheld.join(', ')} are not given to you this turn (over the ${MAX_TOOLS}-tool limit); say so if asked about them.` : ''}`;
   const byName = new Map(available.map((a) => [a.def.name, a]));
   const defs = available.map((a) => a.def);
   // The whole conversation, tool calls and their results included, so a later turn knows what earlier turns really did.
@@ -273,6 +388,7 @@ async function chat(history, user) {
   };
   for (let round = 0; round <= MAX_ROUNDS; round++) {
     const t0 = Date.now();
+    const dynamicSystem = servicesText + sitesHint(sitesFor(user, messages));
     const reply = await anthropic(requestBody(SYSTEM, dynamicSystem, messages, round === MAX_ROUNDS ? [] : defs));
     timings.modelMs.push(Date.now() - t0);
     const u0 = reply.usage || {};
@@ -293,8 +409,8 @@ async function chat(history, user) {
       calls.push({ service: a ? a.service : '?', tool: a ? a.tool : u.name, ok });
       return { type: 'tool_result', tool_use_id: u.id, content: String(text).slice(0, RESULT_LIMIT), is_error: !ok };
     });
-    // A failed call may mean a connection changed (disconnected, expired): list the services again next turn.
-    if (outcomes.some((o) => !o.ok)) forgetServices(user);
+    // A failed call may mean a connection changed (disconnected, expired): refresh the list in the background.
+    if (outcomes.some((o) => !o.ok)) markServicesStale(user);
     messages.push({ role: 'user', content: results });
   }
   return done('Stopped after too many tool calls.');
@@ -403,4 +519,4 @@ if (require.main === module) {
   server.listen(PORT, () => console.log(`mcp-connections-probe on :${PORT}, gateway ${BASE || '(unset)'}, ${DECLARED.length} services`));
 }
 
-module.exports = { selectTools, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS, servicesFor, personKey, requestBody, chat, SERVICES_TTL_MS, PARTIAL_TTL_MS };
+module.exports = { selectTools, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS, servicesFor, markServicesStale, personKey, requestBody, chat, sessionRequest, sitesFrom, sitesFor, sitesHint, REFRESH_AFTER_MS, RETRY_UNAVAILABLE_MS };

@@ -97,37 +97,67 @@ test('the declared list puts Google first: Gmail, Calendar and Atlassian are giv
 });
 
 // ---- PI-2418: the per-person service cache and prompt caching ----
-const { servicesFor, personKey, requestBody, SERVICES_TTL_MS, PARTIAL_TTL_MS } = require('./server.js');
+const { servicesFor, markServicesStale, personKey, requestBody, REFRESH_AFTER_MS, RETRY_UNAVAILABLE_MS } = require('./server.js');
 
-const listing = (status = 'connected') => ({ services: [{ service: 'gmail', status }], tools: [], capped: false, withheld: [] });
+const listing = (status = 'connected', tag = '') => ({ services: [{ service: 'gmail', status }], tools: [], capped: false, withheld: [], tag });
+const never = () => new Promise(() => {});
+/** Resolves with the promise's value, or rejects when it makes the caller wait longer than `ms`. */
+const quick = (p, ms = 100) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`the turn waited over ${ms} ms`)), ms))]);
+const tick = () => new Promise((r) => setImmediate(r));
 
-test('the service list is kept per person for a minute, listed again after it, or at once when fresh', async () => {
+test('the first listing is waited for; later turns are served from the list, per person, and fresh lists at once', async () => {
   let t = 1000; let lists = 0;
   const opts = (extra = {}) => ({ now: () => t, list: async () => { lists++; return listing(); }, ...extra });
   await servicesFor('u-cache-1', opts());
   await servicesFor('u-cache-1', opts());
-  assert.strictEqual(lists, 1, 'second turn within the minute reuses the list');
-  t += SERVICES_TTL_MS - 1; await servicesFor('u-cache-1', opts());
-  assert.strictEqual(lists, 1);
-  t += 2; await servicesFor('u-cache-1', opts());
-  assert.strictEqual(lists, 2, 'listed again after the minute');
+  assert.strictEqual(lists, 1, 'second turn reuses the list');
   await servicesFor('u-cache-1', opts({ fresh: true }));
-  assert.strictEqual(lists, 3, 'fresh lists at once');
+  assert.strictEqual(lists, 2, 'fresh lists at once');
   await servicesFor('u-cache-2', opts());
-  assert.strictEqual(lists, 4, 'another person has their own list');
+  assert.strictEqual(lists, 3, 'another person has their own list');
 });
 
-test('one listing in flight per person; an answer with an unavailable service is kept only briefly; a failure is not kept', async () => {
+test('the v1.3.4 miss: a list with one unlisted service is still served on a turn 20 s later; the retry runs in the background', async () => {
+  let t = 0;
+  await servicesFor('u-partial', { now: () => t, list: async () => listing('unavailable', 'first') });
+  t += 20000; // what a person takes between two questions
+  const second = await quick(servicesFor('u-partial', { now: () => t, list: never }));
+  assert.strictEqual(second.tag, 'first');
+  t = RETRY_UNAVAILABLE_MS + 1;
+  let retried = 0;
+  const third = await quick(servicesFor('u-partial', { now: () => t, list: async () => { retried++; return listing('connected', 'retried'); } }));
+  assert.strictEqual(third.tag, 'first', 'the turn does not wait for the retry');
+  await tick(); await tick();
+  assert.strictEqual(retried, 1, 'the unlisted service is retried in the background');
+  assert.strictEqual((await servicesFor('u-partial', { now: () => t, list: never })).tag, 'retried', 'the next turn gets the new list');
+});
+
+test('a failed call marks the list stale: the next turn is served at once and the list is refreshed behind it', async () => {
+  let t = 0;
+  await servicesFor('u-stale', { now: () => t, list: async () => listing('connected', 'old') });
+  markServicesStale('u-stale');
+  let lists = 0;
+  const next = await quick(servicesFor('u-stale', { now: () => t, list: async () => { lists++; return listing('connected', 'new'); } }));
+  assert.strictEqual(next.tag, 'old');
+  await tick(); await tick();
+  assert.strictEqual(lists, 1);
+  assert.strictEqual((await servicesFor('u-stale', { now: () => t, list: never })).tag, 'new');
+});
+
+test('an old list is refreshed in the background; one listing in flight; a failed refresh keeps the list; a failed first listing is not kept', async () => {
   let t = 0; let lists = 0; let release;
-  const slow = () => new Promise((r) => { lists++; release = () => r(listing('unavailable')); });
+  const slow = () => new Promise((r) => { lists++; release = () => r(listing('connected', 'a')); });
   const a = servicesFor('u-cache-3', { now: () => t, list: slow });
   const b = servicesFor('u-cache-3', { now: () => t, list: slow });
-  release();
+  await tick(); release();
   await Promise.all([a, b]);
   assert.strictEqual(lists, 1, 'the page load and the first question share one listing');
-  t += PARTIAL_TTL_MS + 1;
-  await servicesFor('u-cache-3', { now: () => t, list: async () => { lists++; return listing(); } });
-  assert.strictEqual(lists, 2, 'an unavailable service is retried after the short wait');
+  t += REFRESH_AFTER_MS;
+  const kept = await quick(servicesFor('u-cache-3', { now: () => t, list: async () => { lists++; throw new Error('gateway down'); } }));
+  assert.strictEqual(kept.tag, 'a');
+  await tick(); await tick();
+  assert.strictEqual(lists, 2);
+  assert.strictEqual((await quick(servicesFor('u-cache-3', { now: () => t, list: never }))).tag, 'a', 'a failed refresh keeps the list');
   let fails = 0;
   await assert.rejects(servicesFor('u-cache-4', { list: async () => { fails++; throw new Error('down'); } }));
   await servicesFor('u-cache-4', { list: async () => { fails++; return listing(); } });
@@ -156,4 +186,26 @@ test('the request caches the tools and the fixed system prompt, and the conversa
   const last = requestBody('fixed', '', [{ role: 'user', content: 'q' }], []);
   assert.strictEqual(last.tools, undefined);
   assert.deepStrictEqual(last.messages[0].content, [{ type: 'text', text: 'q', cache_control: { type: 'ephemeral' } }]);
+});
+
+// ---- PI-2418: the Atlassian cloudId in the system prompt ----
+const { sitesFrom, sitesFor, sitesHint } = require('./server.js');
+const SITES = JSON.stringify([{ id: '66ca8973-5e57-465c-ab4f-56682d32d4e1', url: 'https://analyticscom.atlassian.net', name: 'analyticscom', scopes: ['read:jira-work'] }]);
+
+test('the cloudId is read from a getAccessibleAtlassianResources answer', () => {
+  assert.deepStrictEqual(sitesFrom(SITES), [{ id: '66ca8973-5e57-465c-ab4f-56682d32d4e1', name: 'analyticscom', url: 'https://analyticscom.atlassian.net' }]);
+  assert.deepStrictEqual(sitesFrom('not json'), []);
+});
+
+test('a site found earlier in the conversation is put in the prompt, and remembered for the person\'s next chat', () => {
+  const history = [
+    { role: 'user', content: 'my jira tasks' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'r1', name: 'atlassian__getAccessibleAtlassianResources', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'r1', content: SITES, is_error: false }] },
+  ];
+  const hint = sitesHint(sitesFor('u-sites', history));
+  assert.match(hint, /cloudId 66ca8973-5e57-465c-ab4f-56682d32d4e1/);
+  assert.match(hint, /analyticscom/);
+  assert.match(sitesHint(sitesFor('u-sites', [])), /66ca8973/, 'a new chat of the same person');
+  assert.strictEqual(sitesHint(sitesFor('u-nobody', [])), '');
 });
