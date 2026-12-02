@@ -89,7 +89,7 @@ function sessionLost(r) { return r.status === 404 || r.status === 400 || r.statu
 async function openSession(service, user, timeoutMs) {
   const init = await rpc(service, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.6' } },
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.7' } },
   }, user, null, timeoutMs);
   if (!init.status || init.status >= 300) return { init, ok: false, sid: null };
   await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, init.sessionId, timeoutMs);
