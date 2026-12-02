@@ -57,6 +57,11 @@ resources:
 # Every ready sign-in service, none required: the agent uses whichever the person has connected.
 mcp:
   connections:
+    # Google first: services are given to the model in this order under its 200-tool budget.
+    - service: gmail
+      required: false
+    - service: google-calendar
+      required: false
     - service: airtable
       required: false
     - service: atlassian

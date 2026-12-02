@@ -76,3 +76,22 @@ test('a tool result keeps the current turn\'s limit in history, both ways', () =
   const mid = 'y'.repeat(12000);
   assert.strictEqual(cleanHistory(compact([{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: mid }] }]))[0].content[0].content, mid);
 });
+
+test('the declared list puts Google first: Gmail, Calendar and Atlassian are given with Notion, Linear and Miro connected', () => {
+  const declared = [...require('node:fs').readFileSync(require('node:path').join(__dirname, 'insygna.yaml'), 'utf8')
+    .matchAll(/^\s*-\s*service:\s*([a-z0-9-]+)\s*$/gm)].map((m) => m[1]);
+  assert.deepStrictEqual(declared.slice(0, 3), ['gmail', 'google-calendar', 'airtable']);
+  const answers = [
+    { service: 'notion', list: tools('n', 77) }, { service: 'linear', list: tools('l', 76) },
+    { service: 'miro', list: tools('m', 41) }, { service: 'atlassian', list: tools('a', 26) },
+    { service: 'google-calendar', list: tools('c', 12) }, { service: 'gmail', list: tools('g', 10) },
+  ];
+  const r = selectTools(answers, declared, 200);
+  const given = (s) => r.tools.filter((t) => t.service === s).length;
+  assert.strictEqual(given('gmail'), 10);
+  assert.strictEqual(given('google-calendar'), 12);
+  assert.strictEqual(given('atlassian'), 26);
+  assert.deepStrictEqual(r.tools.slice(0, 22).map((t) => t.service), [...Array(10).fill('gmail'), ...Array(12).fill('google-calendar')]);
+  assert.ok(r.tools.length <= 200);
+  assert.deepStrictEqual(r.withheld, ['notion']);
+});
