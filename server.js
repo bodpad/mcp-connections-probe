@@ -86,39 +86,82 @@ function summary(steps, method) {
 
 const PLATFORM = BASE.replace(/\/connect$/, '');
 const MAX_TOOLS = 200;
+// How much of one tool result the model sees — in the turn it was called and in every later turn alike.
+const RESULT_LIMIT = 20000;
+
+function toolDef(service, t) {
+  const schema = t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} };
+  return { service, tool: t.name, def: {
+    name: `${service}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
+    description: String(t.description || t.name).slice(0, 1000),
+    input_schema: { type: 'object', ...schema },
+  } };
+}
+
+function statusOf(list) {
+  if (!list) return 'unavailable';
+  if (list.length && list.every((t) => /^connect_/.test(t.name))) return 'not connected';
+  if (!list.length) return 'not available yet';
+  return 'connected';
+}
+
+/**
+ * Which tools the model gets, from each declared service's tools/list answer ({ service, list }, list null when
+ * unavailable). Deterministic: services in the order they are declared, whatever order they answered in.
+ * Every tool of the connected services first, a service whole or not at all; then the connect_* placeholders of the
+ * services not connected, dropped first when over the budget. A service whose tools were left out is marked
+ * `given: false`, so the status line says so rather than counting tools the model never saw.
+ */
+function selectTools(answers, declared = DECLARED, max = MAX_TOOLS) {
+  const rank = (name) => { const i = declared.indexOf(name); return i < 0 ? declared.length : i; };
+  const ordered = [...answers].sort((a, b) => rank(a.service) - rank(b.service) || a.service.localeCompare(b.service));
+  const entries = ordered.map(({ service, list }) => {
+    const status = statusOf(list);
+    return {
+      service, status, defs: (list || []).map((t) => toolDef(service, t)),
+      link: status === 'not connected' ? `${PLATFORM}/mcp-connections?service=${service}` : null,
+    };
+  });
+  const tools = [];
+  const take = (e) => {
+    if (!e.defs.length) return true;
+    if (tools.length + e.defs.length > max) return false;
+    tools.push(...e.defs);
+    return true;
+  };
+  const given = new Map();
+  for (const e of entries) if (e.status === 'connected') given.set(e.service, take(e));
+  for (const e of entries) if (e.status !== 'connected') given.set(e.service, take(e));
+  const services = entries.map((e) => ({
+    service: e.service, status: e.status, tools: e.status === 'connected' ? e.defs.length : 0,
+    given: given.get(e.service), link: e.link,
+  }));
+  const order = { connected: 0, 'not connected': 1, 'not available yet': 2, unavailable: 3 };
+  services.sort((a, b) => order[a.status] - order[b.status] || rank(a.service) - rank(b.service) || a.service.localeCompare(b.service));
+  const withheld = services.filter((s) => s.status === 'connected' && !s.given).map((s) => s.service);
+  return { services, tools, capped: withheld.length > 0, withheld };
+}
 
 /** Every declared service for this person: its status and its tools (named <service>__<tool>). 5 s per service. */
 async function servicesFor(user) {
-  const services = [];
-  const tools = [];
-  await Promise.all(DECLARED.map(async (service) => {
+  const answers = await Promise.all(DECLARED.map(async (service) => {
     const steps = await probe(service, user, 'tools/list', {}, 5000);
     const r = steps['tools/list'] || steps.initialize;
     const b = r && r.body;
-    const list = b && b.result && Array.isArray(b.result.tools) ? b.result.tools : null;
-    let status; let count = 0;
-    if (!list) status = 'unavailable';
-    else if (list.length && list.every((t) => /^connect_/.test(t.name))) status = 'not connected';
-    else if (!list.length) status = 'not available yet';
-    else { status = 'connected'; count = list.length; }
-    services.push({ service, status, tools: count, link: status === 'not connected' ? `${PLATFORM}/mcp-connections?service=${service}` : null });
-    for (const t of list || []) {
-      const schema = t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} };
-      tools.push({ service, tool: t.name, def: {
-        name: `${service}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
-        description: String(t.description || t.name).slice(0, 1000),
-        input_schema: { type: 'object', ...schema },
-      } });
-    }
+    return { service, list: b && b.result && Array.isArray(b.result.tools) ? b.result.tools : null };
   }));
-  services.sort((a, b) => a.service.localeCompare(b.service));
-  const order = { connected: 0, 'not connected': 1, 'not available yet': 2, unavailable: 3 };
-  services.sort((a, b) => order[a.status] - order[b.status] || a.service.localeCompare(b.service));
-  return { services, tools: tools.slice(0, MAX_TOOLS), capped: tools.length > MAX_TOOLS };
+  return selectTools(answers);
 }
 
 function statusTable(services) {
-  return services.map((s) => `- ${s.service}: ${s.status}${s.status === 'connected' ? ` (${s.tools} tools)` : ''}${s.link ? ` — connect at ${s.link}` : ''}`).join('\n');
+  return services.map((s) => {
+    let line = `- ${s.service}: ${s.status}`;
+    if (s.status === 'connected') {
+      line += s.given ? ` (${s.tools} tools)` : ` (${s.tools} tools, none of them given to you this turn: over the ${MAX_TOOLS}-tool limit)`;
+    }
+    if (s.link) line += ` — connect at ${s.link}`;
+    return line;
+  }).join('\n');
 }
 
 async function anthropic(system, messages, tools) {
@@ -136,8 +179,8 @@ async function anthropic(system, messages, tools) {
 /** One chat turn: the model, with this person's MCP tools, until it answers in words. */
 async function chat(history, user) {
   if (!ANTHROPIC_KEY) return { text: 'No Anthropic key is set for this agent. Grant ANTHROPIC_API_KEY in Keys & Secrets.', calls: [] };
-  const { services, tools: available, capped } = await servicesFor(user);
-  const system = `${SYSTEM}\n\nThe person's services right now (checked just now; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${capped ? `\nOnly the first ${MAX_TOOLS} tools are given to you.` : ''}`;
+  const { services, tools: available, withheld } = await servicesFor(user);
+  const system = `${SYSTEM}\n\nThe person's services right now (checked just now; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${withheld.length ? `\nThe tools of ${withheld.join(', ')} are not given to you this turn (over the ${MAX_TOOLS}-tool limit); say so if asked about them.` : ''}`;
   const byName = new Map(available.map((a) => [a.def.name, a]));
   // The whole conversation, tool calls and their results included, so a later turn knows what earlier turns really did.
   const messages = cleanHistory(history);
@@ -163,7 +206,7 @@ async function chat(history, user) {
         else text = r.error ? `Error: ${r.error}` : `HTTP ${r.status}`;
       }
       calls.push({ service: a ? a.service : '?', tool: a ? a.tool : u.name, ok });
-      results.push({ type: 'tool_result', tool_use_id: u.id, content: String(text).slice(0, 20000), is_error: !ok });
+      results.push({ type: 'tool_result', tool_use_id: u.id, content: String(text).slice(0, RESULT_LIMIT), is_error: !ok });
     }
     messages.push({ role: 'user', content: results });
   }
@@ -182,17 +225,17 @@ function cleanHistory(history) {
     const content = m.content.filter((b) => b && BLOCKS.has(b.type)).map((b) => {
       if (b.type === 'text') return { type: 'text', text: String(b.text || '') };
       if (b.type === 'tool_use') return { type: 'tool_use', id: String(b.id), name: String(b.name), input: b.input || {} };
-      return { type: 'tool_result', tool_use_id: String(b.tool_use_id), content: String(b.content || '').slice(0, 4000), is_error: Boolean(b.is_error) };
+      return { type: 'tool_result', tool_use_id: String(b.tool_use_id), content: String(b.content || '').slice(0, RESULT_LIMIT), is_error: Boolean(b.is_error) };
     });
     if (content.length) out.push({ role: m.role, content });
   }
   return out;
 }
 
-/** The transcript handed back to the page: tool results shortened so the next request stays small. */
+/** The transcript handed back to the page: tool results kept to the limit the model saw them at, so a later turn sees the same. */
 function compact(messages) {
   return messages.map((m) => (Array.isArray(m.content)
-    ? { role: m.role, content: m.content.map((b) => (b.type === 'tool_result' ? { ...b, content: String(b.content || '').slice(0, 4000) } : b)) }
+    ? { role: m.role, content: m.content.map((b) => (b.type === 'tool_result' ? { ...b, content: String(b.content || '').slice(0, RESULT_LIMIT) } : b)) }
     : m));
 }
 
@@ -210,7 +253,7 @@ function send(res, code, obj) {
   res.end(JSON.stringify(obj, null, 2));
 }
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://local');
   const user = req.headers['x-insygna-user'] || null;
   try {
@@ -228,8 +271,8 @@ http.createServer(async (req, res) => {
     }
     if (!BASE) return send(res, 500, { error: 'CONNECTIONS_URL is not set' });
     if (u.pathname === '/services') {
-      const { services, capped } = await servicesFor(user);
-      return send(res, 200, { personHeaderPresent: Boolean(user), services, capped });
+      const { services, capped, withheld } = await servicesFor(user);
+      return send(res, 200, { personHeaderPresent: Boolean(user), services, capped, withheld });
     }
     if (u.pathname === '/chat' && req.method === 'POST') {
       let body;
@@ -267,4 +310,10 @@ http.createServer(async (req, res) => {
   } catch (e) {
     return send(res, 500, { error: String(e) });
   }
-}).listen(PORT, () => console.log(`mcp-connections-probe on :${PORT}, gateway ${BASE || '(unset)'}, ${DECLARED.length} services`));
+});
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`mcp-connections-probe on :${PORT}, gateway ${BASE || '(unset)'}, ${DECLARED.length} services`));
+}
+
+module.exports = { selectTools, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS };

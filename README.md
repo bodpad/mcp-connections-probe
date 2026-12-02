@@ -32,3 +32,8 @@ The server reads that list at start, so `/probe/all` covers it. Publish a new re
 
 `CONNECTIONS_URL=https://<platform host>/connect node server.js` — outside a worker the gateway refuses the call (401),
 since only a worker's sidecar adds the worker identity.
+
+## Tests
+
+`node --test test.js` — which tools the model is given under the 200-tool budget, and the tool-result limit in
+history. No dependencies; `test.js` is not copied into the image.
