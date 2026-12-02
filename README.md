@@ -35,5 +35,7 @@ since only a worker's sidecar adds the worker identity.
 
 ## Tests
 
-`node --test test.js` — which tools the model is given under the 200-tool budget, and the tool-result limit in
-history. No dependencies; `test.js` is not copied into the image.
+`node --test test.js test-chat.js` — which tools the model is given under the 200-tool budget, the tool-result limit
+in history, the per-person service cache, prompt caching, and one chat turn against a fake gateway and model (parallel
+tool calls, no second listing). No dependencies; the tests are not copied into the image. `ANTHROPIC_BASE_URL` points
+the model calls elsewhere (the tests use it).

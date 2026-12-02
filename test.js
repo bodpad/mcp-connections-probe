@@ -95,3 +95,65 @@ test('the declared list puts Google first: Gmail, Calendar and Atlassian are giv
   assert.ok(r.tools.length <= 200);
   assert.deepStrictEqual(r.withheld, ['notion']);
 });
+
+// ---- PI-2418: the per-person service cache and prompt caching ----
+const { servicesFor, personKey, requestBody, SERVICES_TTL_MS, PARTIAL_TTL_MS } = require('./server.js');
+
+const listing = (status = 'connected') => ({ services: [{ service: 'gmail', status }], tools: [], capped: false, withheld: [] });
+
+test('the service list is kept per person for a minute, listed again after it, or at once when fresh', async () => {
+  let t = 1000; let lists = 0;
+  const opts = (extra = {}) => ({ now: () => t, list: async () => { lists++; return listing(); }, ...extra });
+  await servicesFor('u-cache-1', opts());
+  await servicesFor('u-cache-1', opts());
+  assert.strictEqual(lists, 1, 'second turn within the minute reuses the list');
+  t += SERVICES_TTL_MS - 1; await servicesFor('u-cache-1', opts());
+  assert.strictEqual(lists, 1);
+  t += 2; await servicesFor('u-cache-1', opts());
+  assert.strictEqual(lists, 2, 'listed again after the minute');
+  await servicesFor('u-cache-1', opts({ fresh: true }));
+  assert.strictEqual(lists, 3, 'fresh lists at once');
+  await servicesFor('u-cache-2', opts());
+  assert.strictEqual(lists, 4, 'another person has their own list');
+});
+
+test('one listing in flight per person; an answer with an unavailable service is kept only briefly; a failure is not kept', async () => {
+  let t = 0; let lists = 0; let release;
+  const slow = () => new Promise((r) => { lists++; release = () => r(listing('unavailable')); });
+  const a = servicesFor('u-cache-3', { now: () => t, list: slow });
+  const b = servicesFor('u-cache-3', { now: () => t, list: slow });
+  release();
+  await Promise.all([a, b]);
+  assert.strictEqual(lists, 1, 'the page load and the first question share one listing');
+  t += PARTIAL_TTL_MS + 1;
+  await servicesFor('u-cache-3', { now: () => t, list: async () => { lists++; return listing(); } });
+  assert.strictEqual(lists, 2, 'an unavailable service is retried after the short wait');
+  let fails = 0;
+  await assert.rejects(servicesFor('u-cache-4', { list: async () => { fails++; throw new Error('down'); } }));
+  await servicesFor('u-cache-4', { list: async () => { fails++; return listing(); } });
+  assert.strictEqual(fails, 2);
+});
+
+test('the cache key is the token\'s subject, so a new token per request is the same person', () => {
+  const jwt = (sub, n) => ['h', Buffer.from(JSON.stringify({ sub, nonce: n })).toString('base64url'), 's'].join('.');
+  assert.strictEqual(personKey(jwt('auth0|ali', 1)), personKey(jwt('auth0|ali', 2)));
+  assert.notStrictEqual(personKey(jwt('auth0|ali', 1)), personKey(jwt('auth0|bob', 1)));
+  assert.strictEqual(personKey('plain-value'), 'raw:plain-value');
+  assert.strictEqual(personKey(null), '');
+});
+
+test('the request caches the tools and the fixed system prompt, and the conversation so far, without changing it', () => {
+  const tools = [{ name: 'a' }, { name: 'b' }];
+  const messages = [{ role: 'user', content: 'hi' }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'r' }] }];
+  const before = JSON.stringify({ tools, messages });
+  const body = requestBody('fixed', 'per person', messages, tools);
+  assert.strictEqual(body.tools[0].cache_control, undefined);
+  assert.deepStrictEqual(body.tools[1].cache_control, { type: 'ephemeral' });
+  assert.deepStrictEqual(body.system, [{ type: 'text', text: 'fixed', cache_control: { type: 'ephemeral' } }, { type: 'text', text: 'per person' }]);
+  assert.strictEqual(body.messages[0], messages[0]);
+  assert.deepStrictEqual(body.messages[1].content[0].cache_control, { type: 'ephemeral' });
+  assert.strictEqual(JSON.stringify({ tools, messages }), before, 'inputs are not mutated');
+  const last = requestBody('fixed', '', [{ role: 'user', content: 'q' }], []);
+  assert.strictEqual(last.tools, undefined);
+  assert.deepStrictEqual(last.messages[0].content, [{ type: 'text', text: 'q', cache_control: { type: 'ephemeral' } }]);
+});

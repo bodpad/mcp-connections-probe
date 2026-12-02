@@ -142,16 +142,64 @@ function selectTools(answers, declared = DECLARED, max = MAX_TOOLS) {
   return { services, tools, capped: withheld.length > 0, withheld };
 }
 
-/** Every declared service for this person: its status and its tools (named <service>__<tool>). 5 s per service. */
-async function servicesFor(user) {
+// tools/list per service: long enough for a cold first call (token exchange at the gateway), which is why it was
+// "unavailable" at 5 s; the answer is kept for a minute, so the wait is paid once, not on every turn.
+const LIST_TIMEOUT_MS = 12000;
+const SERVICES_TTL_MS = 60000;
+// An answer with a service that could not be listed is kept briefly, so a blip does not hide it for a minute.
+const PARTIAL_TTL_MS = 10000;
+const ANTHROPIC_URL = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
+
+/** Every declared service for this person: its status and its tools (named <service>__<tool>). */
+async function listServices(user) {
   const answers = await Promise.all(DECLARED.map(async (service) => {
-    const steps = await probe(service, user, 'tools/list', {}, 5000);
+    const steps = await probe(service, user, 'tools/list', {}, LIST_TIMEOUT_MS);
     const r = steps['tools/list'] || steps.initialize;
     const b = r && r.body;
     return { service, list: b && b.result && Array.isArray(b.result.tools) ? b.result.tools : null };
   }));
   return selectTools(answers);
 }
+
+/**
+ * The person a request is for, as a cache key: the subject of the X-Insygna-User token when it reads as a JWT (a new
+ * token per request must not mean a new cache entry), else the header itself. Only a cache key: the gateway verifies
+ * the token on every call, so nothing is granted by it.
+ */
+function personKey(user) {
+  if (!user) return '';
+  const parts = String(user).split('.');
+  if (parts.length === 3) {
+    try {
+      const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      if (claims && claims.sub) return `sub:${claims.sub}`;
+    } catch { /* not a JWT: fall through */ }
+  }
+  return `raw:${user}`;
+}
+
+const servicesCache = new Map();
+
+/**
+ * servicesFor with a per-person cache: kept SERVICES_TTL_MS (PARTIAL_TTL_MS when a service could not be listed), one
+ * listing in flight per person, `fresh` to list again (the page does on load, so a Connect or Disconnect shows at once).
+ */
+function servicesFor(user, { fresh = false, now = Date.now, list = listServices } = {}) {
+  const key = personKey(user);
+  const hit = servicesCache.get(key);
+  if (!fresh && hit && (hit.pending || now() - hit.at < hit.ttl)) return hit.promise;
+  const entry = { at: now(), ttl: SERVICES_TTL_MS, pending: true };
+  entry.promise = list(user).then((value) => {
+    entry.pending = false;
+    entry.at = now();
+    entry.ttl = value.services.some((s) => s.status === 'unavailable') ? PARTIAL_TTL_MS : SERVICES_TTL_MS;
+    return value;
+  }, (e) => { servicesCache.delete(key); throw e; });
+  servicesCache.set(key, entry);
+  return entry.promise;
+}
+
+function forgetServices(user) { servicesCache.delete(personKey(user)); }
 
 function statusTable(services) {
   return services.map((s) => {
@@ -164,53 +212,92 @@ function statusTable(services) {
   }).join('\n');
 }
 
-async function anthropic(system, messages, tools) {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
+/**
+ * The request body, with prompt caching: the tools and the fixed system prompt are the same on every round of every
+ * turn, so each carries a cache breakpoint; the person's service list follows uncached. A third breakpoint on the last
+ * message lets a later round reuse the conversation so far. The caller's messages are not changed.
+ */
+function requestBody(staticSystem, dynamicSystem, messages, tools) {
+  const cachedTools = tools.map((t, i) => (i === tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t));
+  const system = [{ type: 'text', text: staticSystem, cache_control: { type: 'ephemeral' } }];
+  if (dynamicSystem) system.push({ type: 'text', text: dynamicSystem });
+  const sent = messages.map((m, i) => {
+    if (i !== messages.length - 1) return m;
+    const content = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content;
+    if (!content.length) return m;
+    return { role: m.role, content: content.map((c, j) => (j === content.length - 1 ? { ...c, cache_control: { type: 'ephemeral' } } : c)) };
+  });
+  return { model: MODEL, max_tokens: 1500, system, messages: sent, tools: cachedTools.length ? cachedTools : undefined };
+}
+
+async function anthropic(body) {
+  const res = await fetch(`${ANTHROPIC_URL}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1500, system, messages, tools: tools.length ? tools : undefined }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(90000),
   });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(`The model answered ${res.status}: ${body && body.error ? body.error.message : 'no details'}`);
-  return body;
+  const reply = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`The model answered ${res.status}: ${reply && reply.error ? reply.error.message : 'no details'}`);
+  return reply;
+}
+
+/** One tool call through the gateway: the text the model gets, and whether it succeeded. */
+async function callTool(a, u, user) {
+  if (!a) return { text: `Unknown tool ${u.name}`, ok: false };
+  const steps = await probe(a.service, user, 'tools/call', { name: a.tool, arguments: u.input || {} });
+  const r = steps['tools/call'] || steps.initialize;
+  const b = r.body;
+  if (b && b.result) return { text: (b.result.content || []).map((c) => c.text || '').join('\n') || JSON.stringify(b.result), ok: !b.result.isError };
+  if (b && b.error) return { text: `Error: ${b.error.message || JSON.stringify(b.error)}`, ok: false };
+  return { text: r.error ? `Error: ${r.error}` : `HTTP ${r.status}`, ok: false };
 }
 
 /** One chat turn: the model, with this person's MCP tools, until it answers in words. */
 async function chat(history, user) {
   if (!ANTHROPIC_KEY) return { text: 'No Anthropic key is set for this agent. Grant ANTHROPIC_API_KEY in Keys & Secrets.', calls: [] };
+  const started = Date.now();
+  const timings = { servicesMs: 0, modelMs: [], toolsMs: [], cache: [] };
   const { services, tools: available, withheld } = await servicesFor(user);
-  const system = `${SYSTEM}\n\nThe person's services right now (checked just now; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${withheld.length ? `\nThe tools of ${withheld.join(', ')} are not given to you this turn (over the ${MAX_TOOLS}-tool limit); say so if asked about them.` : ''}`;
+  timings.servicesMs = Date.now() - started;
+  const dynamicSystem = `The person's services (checked within the last minute; answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${withheld.length ? `\nThe tools of ${withheld.join(', ')} are not given to you this turn (over the ${MAX_TOOLS}-tool limit); say so if asked about them.` : ''}`;
   const byName = new Map(available.map((a) => [a.def.name, a]));
+  const defs = available.map((a) => a.def);
   // The whole conversation, tool calls and their results included, so a later turn knows what earlier turns really did.
   const messages = cleanHistory(history);
   const calls = [];
+  const done = (text) => {
+    timings.totalMs = Date.now() - started;
+    console.log(`turn ${JSON.stringify(timings)}`);
+    return { text, calls, messages: compact(messages), timings };
+  };
   for (let round = 0; round <= MAX_ROUNDS; round++) {
-    const reply = await anthropic(system, messages, round === MAX_ROUNDS ? [] : available.map((a) => a.def));
+    const t0 = Date.now();
+    const reply = await anthropic(requestBody(SYSTEM, dynamicSystem, messages, round === MAX_ROUNDS ? [] : defs));
+    timings.modelMs.push(Date.now() - t0);
+    const u0 = reply.usage || {};
+    timings.cache.push({ read: u0.cache_read_input_tokens || 0, written: u0.cache_creation_input_tokens || 0, input: u0.input_tokens || 0 });
     const uses = (reply.content || []).filter((c) => c.type === 'tool_use');
     if (!uses.length) {
       messages.push({ role: 'assistant', content: reply.content || [] });
-      return { text: (reply.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n').trim(), calls, messages: compact(messages) };
+      return done((reply.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n').trim());
     }
     messages.push({ role: 'assistant', content: reply.content });
-    const results = [];
-    for (const u of uses) {
+    // A round's tool calls run together; results keep the order the model asked for them in.
+    const t1 = Date.now();
+    const outcomes = await Promise.all(uses.map((u) => callTool(byName.get(u.name), u, user)));
+    timings.toolsMs.push(Date.now() - t1);
+    const results = uses.map((u, i) => {
       const a = byName.get(u.name);
-      let text; let ok = false;
-      if (!a) { text = `Unknown tool ${u.name}`; } else {
-        const steps = await probe(a.service, user, 'tools/call', { name: a.tool, arguments: u.input || {} });
-        const r = steps['tools/call'] || steps.initialize;
-        const b = r.body;
-        if (b && b.result) { text = (b.result.content || []).map((c) => c.text || '').join('\n') || JSON.stringify(b.result); ok = !b.result.isError; }
-        else if (b && b.error) text = `Error: ${b.error.message || JSON.stringify(b.error)}`;
-        else text = r.error ? `Error: ${r.error}` : `HTTP ${r.status}`;
-      }
+      const { text, ok } = outcomes[i];
       calls.push({ service: a ? a.service : '?', tool: a ? a.tool : u.name, ok });
-      results.push({ type: 'tool_result', tool_use_id: u.id, content: String(text).slice(0, RESULT_LIMIT), is_error: !ok });
-    }
+      return { type: 'tool_result', tool_use_id: u.id, content: String(text).slice(0, RESULT_LIMIT), is_error: !ok };
+    });
+    // A failed call may mean a connection changed (disconnected, expired): list the services again next turn.
+    if (outcomes.some((o) => !o.ok)) forgetServices(user);
     messages.push({ role: 'user', content: results });
   }
-  return { text: 'Stopped after too many tool calls.', calls, messages: compact(messages) };
+  return done('Stopped after too many tool calls.');
 }
 
 const BLOCKS = new Set(['text', 'tool_use', 'tool_result']);
@@ -271,7 +358,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (!BASE) return send(res, 500, { error: 'CONNECTIONS_URL is not set' });
     if (u.pathname === '/services') {
-      const { services, capped, withheld } = await servicesFor(user);
+      const { services, capped, withheld } = await servicesFor(user, { fresh: true });
       return send(res, 200, { personHeaderPresent: Boolean(user), services, capped, withheld });
     }
     if (u.pathname === '/chat' && req.method === 'POST') {
@@ -316,4 +403,4 @@ if (require.main === module) {
   server.listen(PORT, () => console.log(`mcp-connections-probe on :${PORT}, gateway ${BASE || '(unset)'}, ${DECLARED.length} services`));
 }
 
-module.exports = { selectTools, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS };
+module.exports = { selectTools, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS, servicesFor, personKey, requestBody, chat, SERVICES_TTL_MS, PARTIAL_TTL_MS };
