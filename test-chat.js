@@ -7,7 +7,7 @@ const http = require('node:http');
 const LIST_MS = 300; const CALL_MS = 800;
 const counts = { list: 0, call: 0, model: 0, init: 0, lost: 0 };
 const bodies = [];
-const SITES = JSON.stringify([{ id: '66ca8973-5e57-465c-ab4f-56682d32d4e1', url: 'https://analyticscom.atlassian.net', name: 'analyticscom' }]);
+const SITES = JSON.stringify({ data: { resources: [{ cloudId: '66ca8973-5e57-465c-ab4f-56682d32d4e1', url: 'https://analyticscom.atlassian.net', products: [{ id: 'jira', access: 'read-write' }] }] } });
 // Sessions the fake gateway knows; `forget` drops them all, like a restart.
 let known = new Set(); let next = 0;
 const forget = () => { known = new Set(); };

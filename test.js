@@ -195,6 +195,10 @@ const SITES = JSON.stringify([{ id: '66ca8973-5e57-465c-ab4f-56682d32d4e1', url:
 test('the cloudId is read from a getAccessibleAtlassianResources answer', () => {
   assert.deepStrictEqual(sitesFrom(SITES), [{ id: '66ca8973-5e57-465c-ab4f-56682d32d4e1', name: 'analyticscom', url: 'https://analyticscom.atlassian.net' }]);
   assert.deepStrictEqual(sitesFrom('not json'), []);
+  // the shape Atlassian's MCP server really answers with (develop, 2026-12-02): cloudId, url, products — no id, no name
+  const real = JSON.stringify({ data: { resources: [{ cloudId: '66ca8973-5e57-465c-ab4f-56682d32d4e1', url: 'https://analyticscom.atlassian.net', products: [{ id: 'jira', access: 'read-write' }] }] } });
+  assert.deepStrictEqual(sitesFrom(real), [{ id: '66ca8973-5e57-465c-ab4f-56682d32d4e1', name: '', url: 'https://analyticscom.atlassian.net' }]);
+  assert.match(sitesHint(sitesFrom(real)), /https:\/\/analyticscom\.atlassian\.net — cloudId 66ca8973/);
 });
 
 test('a site found earlier in the conversation is put in the prompt, and remembered for the person\'s next chat', () => {

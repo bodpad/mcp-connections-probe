@@ -89,7 +89,7 @@ function sessionLost(r) { return r.status === 404 || r.status === 400 || r.statu
 async function openSession(service, user, timeoutMs) {
   const init = await rpc(service, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.5' } },
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.6' } },
   }, user, null, timeoutMs);
   if (!init.status || init.status >= 300) return { init, ok: false, sid: null };
   await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, init.sessionId, timeoutMs);
@@ -269,12 +269,14 @@ function sitesFrom(text) {
   const visit = (v) => {
     if (Array.isArray(v)) return v.forEach(visit);
     if (!v || typeof v !== 'object') return;
-    if (typeof v.id === 'string' && /^[0-9a-f-]{36}$/i.test(v.id) && typeof v.url === 'string') out.push({ id: v.id, name: String(v.name || ''), url: v.url });
+    // Atlassian's MCP answers {"data":{"resources":[{"cloudId", "url", "products"}]}}; its REST API says "id" and "name".
+    const id = typeof v.cloudId === 'string' ? v.cloudId : v.id;
+    if (typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id) && typeof v.url === 'string') out.push({ id, name: String(v.name || ''), url: v.url });
     Object.values(v).forEach(visit);
   };
   try { visit(JSON.parse(text)); } catch { /* not JSON */ }
   if (!out.length) {
-    for (const m of String(text).matchAll(/"id"\s*:\s*"([0-9a-f-]{36})"[^{}]*?"url"\s*:\s*"([^"]+)"/gi)) out.push({ id: m[1], name: '', url: m[2] });
+    for (const m of String(text).matchAll(/"(?:cloudId|id)"\s*:\s*"([0-9a-f-]{36})"[^{}]*?"url"\s*:\s*"([^"]+)"/gi)) out.push({ id: m[1], name: '', url: m[2] });
   }
   const seen = new Set();
   return out.filter((x) => !seen.has(x.id) && seen.add(x.id));
