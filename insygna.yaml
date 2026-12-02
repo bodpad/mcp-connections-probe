@@ -72,6 +72,8 @@ mcp:
       required: false
     - service: exa
       required: false
+    - service: github
+      required: false
     - service: gitlab
       required: false
     - service: hugging-face
