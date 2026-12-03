@@ -62,6 +62,8 @@ mcp:
       required: false
     - service: google-calendar
       required: false
+    - service: microsoft-365
+      required: false
     - service: airtable
       required: false
     - service: atlassian
