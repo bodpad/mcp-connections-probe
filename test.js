@@ -80,7 +80,7 @@ test('a tool result keeps the current turn\'s limit in history, both ways', () =
 test('the declared list puts Google first: Gmail, Calendar and Atlassian are given with Notion, Linear and Miro connected', () => {
   const declared = [...require('node:fs').readFileSync(require('node:path').join(__dirname, 'insygna.yaml'), 'utf8')
     .matchAll(/^\s*-\s*service:\s*([a-z0-9-]+)\s*$/gm)].map((m) => m[1]);
-  assert.deepStrictEqual(declared.slice(0, 3), ['gmail', 'google-calendar', 'airtable']);
+  assert.deepStrictEqual(declared.slice(0, 3), ['gmail', 'google-calendar', 'microsoft-365']);
   const answers = [
     { service: 'notion', list: tools('n', 77) }, { service: 'linear', list: tools('l', 76) },
     { service: 'miro', list: tools('m', 41) }, { service: 'atlassian', list: tools('a', 26) },

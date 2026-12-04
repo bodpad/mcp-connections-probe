@@ -74,41 +74,60 @@ async function probe(service, user, method, params, timeoutMs = TIMEOUT_MS) {
   return steps;
 }
 
-// ---- MCP sessions, kept per person and service (PI-2418) ----
-// A session the server gave (mcp-session-id) is reused for every later request of that person to that service, in
-// this turn and the next, instead of initialize + notifications/initialized before each one. A server that gives no
-// session id is stateless and keeps the handshake per request. A kept session the server no longer knows (404, 400,
-// 410 — e.g. it restarted, or the request reached another replica) is dropped and the request sent once more on a
-// new one; a request that may have run (no HTTP answer) is never repeated.
+// ---- MCP sessions, kept per person and service (PI-2418, PI-2479) ----
+// The handshake (initialize + notifications/initialized) is made once per person and service and reused for every
+// later request of that person to that service, in this turn and the next. A server that gives a session id
+// (mcp-session-id) is sent it on each request; one that gives none (Google's Gmail MCP) is stateless and is simply
+// not handshaken again — before PI-2479 it was, before every request, which cost ~1.6 s per Gmail call. A kept
+// session the server no longer knows (404, 400, 410, or a JSON-RPC error about the session, the initialization or
+// the protocol version — e.g. it restarted, or the request reached another replica) is dropped and the request sent
+// once more after a new handshake; a request that may have run (no HTTP answer) is never repeated. A session with an
+// id expires after 10 idle minutes; a stateless one lasts for the process.
 const SESSION_TTL_MS = 10 * 60000;
 const sessions = new Map();
+const opening = new Map(); // key → the handshake in flight, shared by parallel requests
 let rpcId = 10;
 
-function sessionLost(r) { return r.status === 404 || r.status === 400 || r.status === 410; }
+function sessionLost(r) {
+  if (r.status === 404 || r.status === 400 || r.status === 410) return true;
+  const b = r.body;
+  const errors = (Array.isArray(b) ? b : [b]).filter((x) => x && typeof x === 'object' && x.error);
+  return errors.some((x) => /session|initiali[sz]|protocol version/i.test(String(x.error.message || '')));
+}
 
 async function openSession(service, user, timeoutMs) {
   const init = await rpc(service, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.7' } },
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.9' } },
   }, user, null, timeoutMs);
   if (!init.status || init.status >= 300) return { init, ok: false, sid: null };
   await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, init.sessionId, timeoutMs);
-  return { init, ok: true, sid: init.sessionId || null };
+  const b = init.body;
+  // Only an answer that really initialized is kept: an error in place of the result is handshaken again next time.
+  const keep = !!(b && typeof b === 'object' && !Array.isArray(b) && b.result && !b.error);
+  return { init, ok: true, sid: init.sessionId || null, keep };
 }
 
 /** One request on the person's session with the service; `steps` as probe() returns them, `reused` when no handshake was needed. */
 async function sessionRequest(service, user, method, params, timeoutMs = TIMEOUT_MS, now = Date.now) {
   const key = `${personKey(user)}|${service}`;
   const kept = sessions.get(key);
-  if (kept && now() - kept.at < SESSION_TTL_MS) {
+  if (kept && (!kept.id || now() - kept.at < SESSION_TTL_MS)) {
     const r = await rpc(service, { jsonrpc: '2.0', id: ++rpcId, method, params: params || {} }, user, kept.id, timeoutMs);
     if (!sessionLost(r)) { kept.at = now(); return { steps: { [method]: r }, reused: true }; }
+    if (sessions.get(key) === kept) sessions.delete(key);
+  } else if (kept) sessions.delete(key);
+  let pending = opening.get(key);
+  if (!pending) {
+    pending = openSession(service, user, timeoutMs).then((opened) => {
+      if (opened.ok && (opened.sid || opened.keep)) sessions.set(key, { id: opened.sid, at: now() });
+      return opened;
+    }).finally(() => opening.delete(key));
+    opening.set(key, pending);
   }
-  sessions.delete(key);
-  const opened = await openSession(service, user, timeoutMs);
+  const opened = await pending;
   const steps = { initialize: opened.init };
   if (!opened.ok) return { steps, reused: false };
-  if (opened.sid) sessions.set(key, { id: opened.sid, at: now() });
   steps[method] = await rpc(service, { jsonrpc: '2.0', id: ++rpcId, method, params: params || {} }, user, opened.sid, timeoutMs);
   return { steps, reused: false };
 }

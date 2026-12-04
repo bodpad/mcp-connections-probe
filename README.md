@@ -35,9 +35,11 @@ since only a worker's sidecar adds the worker identity.
 
 ## Tests
 
-`node --test test.js test-chat.js` — which tools the model is given under the 200-tool budget, the tool-result limit
+`node --test test.js test-chat.js test-session.js` — which tools the model is given under the 200-tool budget, the tool-result limit
 in history, the per-person service list (served from the cache, refreshed in the background, never waited for after the
 first listing), prompt caching, the Atlassian cloudId in the prompt, and chat turns against a fake gateway and model
-(parallel tool calls, no second listing, MCP sessions reused across turns and reopened when the gateway forgets them).
+(parallel tool calls, no second listing, MCP sessions reused across turns and reopened when the gateway forgets them),
+and the MCP handshake made once per person and service, also for a server that gives no session id (Gmail), and made
+again only when the server says it does not know the caller.
 No dependencies; the tests are not copied into the image. `ANTHROPIC_BASE_URL` points the model calls elsewhere (the
 tests use it).
