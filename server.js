@@ -98,7 +98,7 @@ function sessionLost(r) {
 async function openSession(service, user, timeoutMs) {
   const init = await rpc(service, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.9' } },
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.10' } },
   }, user, null, timeoutMs);
   if (!init.status || init.status >= 300) return { init, ok: false, sid: null };
   await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, init.sessionId, timeoutMs);

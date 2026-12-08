@@ -96,7 +96,13 @@ mcp:
       required: false
     - service: sentry
       required: false
+    - service: smartsheet
+      required: false
     - service: stripe
+      required: false
+    - service: todoist
+      required: false
+    - service: wrike
       required: false
     - service: zapier
       required: false
