@@ -98,7 +98,7 @@ function sessionLost(r) {
 async function openSession(service, user, timeoutMs) {
   const init = await rpc(service, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.10' } },
+    params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'mcp-connections-probe', version: '1.3.11' } },
   }, user, null, timeoutMs);
   if (!init.status || init.status >= 300) return { init, ok: false, sid: null };
   await rpc(service, { jsonrpc: '2.0', method: 'notifications/initialized' }, user, init.sessionId, timeoutMs);
@@ -170,9 +170,11 @@ function statusOf(list) {
  * services not connected, dropped first when over the budget. A service whose tools were left out is marked
  * `given: false`, so the status line says so rather than counting tools the model never saw.
  */
-function selectTools(answers, declared = DECLARED, max = MAX_TOOLS) {
+function selectTools(answers, declared = DECLARED, max = MAX_TOOLS, prefer = []) {
   const rank = (name) => { const i = declared.indexOf(name); return i < 0 ? declared.length : i; };
-  const ordered = [...answers].sort((a, b) => rank(a.service) - rank(b.service) || a.service.localeCompare(b.service));
+  // A service the person named this turn takes tools first, so asking about it is never answered "over the limit".
+  const first = (name) => (prefer.includes(name) ? 0 : 1);
+  const ordered = [...answers].sort((a, b) => first(a.service) - first(b.service) || rank(a.service) - rank(b.service) || a.service.localeCompare(b.service));
   const entries = ordered.map(({ service, list }) => {
     const status = statusOf(list);
     return {
@@ -197,7 +199,25 @@ function selectTools(answers, declared = DECLARED, max = MAX_TOOLS) {
   const order = { connected: 0, 'not connected': 1, 'not available yet': 2, unavailable: 3 };
   services.sort((a, b) => order[a.status] - order[b.status] || rank(a.service) - rank(b.service) || a.service.localeCompare(b.service));
   const withheld = services.filter((s) => s.status === 'connected' && !s.given).map((s) => s.service);
-  return { services, tools, capped: withheld.length > 0, withheld };
+  return { services, tools, capped: withheld.length > 0, withheld, answers };
+}
+
+/** The withheld services a message names ("Todoist", "google calendar"), in the order they are withheld. */
+function namedIn(text, withheld) {
+  const t = ` ${String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ')} `;
+  return withheld.filter((s) => t.includes(` ${s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `));
+}
+
+/** The latest thing the person typed. */
+function lastUserText(history) {
+  for (let i = (history || []).length - 1; i >= 0; i--) {
+    const m = history[i];
+    if (!m || m.role !== 'user') continue;
+    if (typeof m.content === 'string') return m.content;
+    const text = (m.content || []).filter((c) => c && c.type === 'text').map((c) => c.text).join(' ');
+    if (text) return text;
+  }
+  return '';
 }
 
 // tools/list per service: long enough for a cold first call (token exchange at the gateway).
@@ -394,7 +414,9 @@ async function chat(history, user) {
   if (!ANTHROPIC_KEY) return { text: 'No Anthropic key is set for this agent. Grant ANTHROPIC_API_KEY in Keys & Secrets.', calls: [] };
   const started = Date.now();
   const timings = { servicesMs: 0, modelMs: [], toolsMs: [], cache: [] };
-  const { services, tools: available, withheld } = await servicesFor(user);
+  let { services, tools: available, withheld, answers } = await servicesFor(user);
+  const named = answers ? namedIn(lastUserText(history), withheld) : [];
+  if (named.length) ({ services, tools: available, withheld } = selectTools(answers, DECLARED, MAX_TOOLS, named));
   timings.servicesMs = Date.now() - started;
   const servicesText = `The person's services (answer questions about what you can reach from this list, in the person's language):\n${statusTable(services)}${withheld.length ? `\nThe tools of ${withheld.join(', ')} are not given to you this turn (over the ${MAX_TOOLS}-tool limit); say so if asked about them.` : ''}`;
   const byName = new Map(available.map((a) => [a.def.name, a]));
@@ -540,4 +562,4 @@ if (require.main === module) {
   server.listen(PORT, () => console.log(`mcp-connections-probe on :${PORT}, gateway ${BASE || '(unset)'}, ${DECLARED.length} services`));
 }
 
-module.exports = { selectTools, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS, servicesFor, markServicesStale, personKey, requestBody, chat, sessionRequest, sitesFrom, sitesFor, sitesHint, REFRESH_AFTER_MS, RETRY_UNAVAILABLE_MS };
+module.exports = { selectTools, namedIn, lastUserText, statusTable, cleanHistory, compact, RESULT_LIMIT, MAX_TOOLS, servicesFor, markServicesStale, personKey, requestBody, chat, sessionRequest, sitesFrom, sitesFor, sitesHint, REFRESH_AFTER_MS, RETRY_UNAVAILABLE_MS };

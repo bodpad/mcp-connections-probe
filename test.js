@@ -213,3 +213,21 @@ test('a site found earlier in the conversation is put in the prompt, and remembe
   assert.match(sitesHint(sitesFor('u-sites', [])), /66ca8973/, 'a new chat of the same person');
   assert.strictEqual(sitesHint(sitesFor('u-nobody', [])), '');
 });
+
+test('a service named in the message takes tools first, never over the limit', () => {
+  const answers = [
+    { service: 'notion', list: tools('n', 77) }, { service: 'linear', list: tools('l', 76) },
+    { service: 'miro', list: tools('m', 41) }, { service: 'atlassian', list: tools('a', 26) },
+  ];
+  const plain = selectTools(answers, DECLARED, 200);
+  assert.deepStrictEqual(plain.withheld, ['notion']);
+  const { namedIn, lastUserText } = require('./server.js');
+  const named = namedIn(lastUserText([{ role: 'user', content: 'Using Notion only: list my pages.' }]), plain.withheld);
+  assert.deepStrictEqual(named, ['notion']);
+  const r = selectTools(answers, DECLARED, 200, named);
+  assert.strictEqual(r.tools.filter((t) => t.service === 'notion').length, 77);
+  assert.ok(!r.withheld.includes('notion'));
+  assert.ok(r.tools.length <= 200);
+  assert.deepStrictEqual(namedIn('my google calendar', ['google-calendar']), ['google-calendar']);
+  assert.deepStrictEqual(namedIn('notional figures', ['notion']), []);
+});
